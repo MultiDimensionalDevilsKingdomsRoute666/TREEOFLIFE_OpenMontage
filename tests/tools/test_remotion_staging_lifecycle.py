@@ -1,6 +1,4 @@
-"""Lifecycle guarantees for the Remotion render-scoped public dir.
-
-Two defects this locks down:
+"""Lifecycle guarantees for Remotion's per-render props and staged media.
 
 1. A public dir named only after the output stem is shared by every render of
    that output — concurrent renders overwrite each other's staged media, the
@@ -8,10 +6,12 @@ Two defects this locks down:
    pre-existing directory that happens to match the name.
 2. Staging that runs *before* the try/finally leaves staged user media on disk
    when setup fails after the directory was created but before the render.
+3. A shared props file can be overwritten or removed by a sibling render.
 """
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
@@ -80,6 +80,40 @@ def test_public_dir_is_unique_per_render(tmp_path, render):
     assert dirs[0] != dirs[1], f"concurrent renders would collide on {dirs[0]}"
 
 
+def test_overlapping_renders_keep_their_own_props(tmp_path, render, monkeypatch):
+    tool, _ = render
+
+    def render_title(title):
+        return tool.execute({
+            "operation": "remotion_render",
+            "output_path": str(tmp_path / f"{title}.mp4"),
+            "composition_data": {
+                "renderer_family": "cinematic-trailer",
+                "scenes": [{"kind": "title", "text": title}],
+            },
+        })
+
+    def fake_run(cmd, **kwargs):
+        output = Path(cmd[5])
+        props_arg = next(arg for arg in cmd if arg.startswith("--props="))
+        props_path = Path(props_arg.removeprefix("--props="))
+        if output.stem == "ALPHA":
+            # Finish the second render while the first CLI is waiting to read its props.
+            second = render_title("BRAVO")
+            assert second.success, second.error
+        props = json.loads(props_path.read_text(encoding="utf-8"))
+        output.write_text(props["scenes"][0]["text"], encoding="utf-8")
+
+    monkeypatch.setattr(tool, "run_command", fake_run)
+    first = render_title("ALPHA")
+
+    assert first.success, first.error
+    assert {path.name: path.read_text(encoding="utf-8") for path in tmp_path.iterdir()} == {
+        "ALPHA.mp4": "ALPHA",
+        "BRAVO.mp4": "BRAVO",
+    }
+
+
 def test_staged_media_cleaned_up_after_render(tmp_path, render):
     tool, _ = render
     source = _mp4(tmp_path / "assets" / "clip.mp4")
@@ -96,22 +130,20 @@ def test_pre_render_failure_still_cleans_staged_media(tmp_path, monkeypatch, ren
     Staging created the directory and copied user media into it; if the guard
     only wraps run_command, that media is left behind.
     """
-    tool, _ = render
+    tool, calls = render
     source = _mp4(tmp_path / "assets" / "clip.mp4")
 
-    real_open = open
+    def fail_write(*args, **kwargs):
+        raise OSError("disk full")
 
-    def exploding_open(file, mode="r", *args, **kwargs):
-        if str(file).endswith(".remotion_props.json") and "w" in mode:
-            raise OSError("disk full")
-        return real_open(file, mode, *args, **kwargs)
-
-    monkeypatch.setattr("builtins.open", exploding_open)
+    monkeypatch.setattr(json, "dump", fail_write)
 
     result = tool._remotion_render(_inputs(tmp_path, source))
 
     assert not result.success
-    assert _staging_dirs(tmp_path) == [], "staged user media leaked after setup failure"
+    assert "disk full" in result.error
+    assert calls == []
+    assert list((tmp_path / "renders").iterdir()) == []
 
 
 def test_cleanup_leaves_preexisting_dirs_alone(tmp_path, render):
